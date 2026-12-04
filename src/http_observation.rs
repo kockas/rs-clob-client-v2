@@ -75,6 +75,10 @@ pub struct RateLimitTier {
     pub tier: String,
     pub tier_details: RateLimitTierDetails,
     pub period: u64,
+    /// Sent by the venue (seen 9 Nov and 4 Dec 2026, e.g. 30000); not used. Declared so the reply carries no
+    /// unknown field. Any JSON value or its absence is accepted, so a change of its type cannot fail the tier read.
+    #[serde(default)]
+    pub next_tier_threshold: Option<serde_json::Value>,
 }
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct RateLimitTierDetails {
@@ -84,4 +88,8 @@ pub struct RateLimitTierDetails {
     pub cancel_burst: u64,
     pub allow_negative: bool,
     pub volume_threshold: u64,
+    /// Sent by the venue (seen 9 Nov and 4 Dec 2026, e.g. "standard"); not used. Declared so the reply carries no
+    /// unknown field. Any JSON value or its absence is accepted, so a change of its type cannot fail the tier read.
+    #[serde(default)]
+    pub name: Option<serde_json::Value>,
 }

@@ -461,3 +461,99 @@ async fn ordinary_reads_also_surface_redirect_without_following() {
     );
     assert!(target.seen.lock().unwrap().is_empty());
 }
+
+/// The signer-tier reply, RECONSTRUCTED (key order not verified). The live console of the London box logged at
+/// 2026-12-04T13:28:25Z the two fields this struct did not declare: `next_tier_threshold` = 30000 and
+/// `tier_details.name` = "standard". The declared values are the operator's capture of 9 Nov 2026
+/// (worker `docs/architecture/astra_recurring_pm_api_source_20261109.json`, `response_bytes` 222): compact JSON
+/// of the declared fields is 176 bytes, with the two new fields exactly 222, so the reply then held both and no other.
+fn tier_reply_20261204() -> Value {
+    json!({"tier":"standard","tier_details":{"name":"standard","order_rate_per_sec":40,"order_burst":60,
+        "cancel_rate_per_sec":80,"cancel_burst":120,"allow_negative":true,"volume_threshold":0},
+        "period":30,"next_tier_threshold":30000})
+}
+
+/// Reads `body` through the authenticated tier endpoint; returns the limits and everything logged meanwhile.
+async fn read_tier(body: Value, logs: &Logs) -> ([u64; 4], String) {
+    logs.0.lock().unwrap().clear();
+    let server = Server::new(200, body, "").await;
+    let client = server.client().await;
+    let reply = client
+        .rate_limit_tier()
+        .await
+        .expect("the tier reply must read");
+    assert_eq!(reply.data.tier, "standard");
+    let d = &reply.data.tier_details;
+    let limits = [
+        d.order_rate_per_sec,
+        d.order_burst,
+        d.cancel_rate_per_sec,
+        d.cancel_burst,
+    ];
+    (
+        limits,
+        String::from_utf8(logs.0.lock().unwrap().clone()).unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tier_reply_of_4_dec_reads_without_unknown_fields_and_any_value_of_the_two_fields_reads() {
+    let logs = Logs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(logs.clone())
+        .finish();
+    // Thread-local for the whole test: another test of this file installs the global default.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // Positive control: the same capture does see an unknown field.
+    let mut invented = tier_reply_20261204();
+    invented["probe_unknown"] = json!(1);
+    let (limits, out) = read_tier(invented, &logs).await;
+    assert_eq!(limits, [40, 60, 80, 120]);
+    assert!(
+        out.contains("unknown field in API response") && out.contains("probe_unknown"),
+        "{out}"
+    );
+
+    let (limits, out) = read_tier(tier_reply_20261204(), &logs).await;
+    assert_eq!(limits, [40, 60, 80, 120]);
+    assert!(
+        out.contains("deserializing JSON"),
+        "the capture saw no deserialization: {out}"
+    );
+    assert!(!out.contains("unknown field"), "{out}");
+
+    // Declared but unused: absence, null or another type must never fail the read.
+    for (threshold, name) in [
+        (None, None),
+        (Some(Value::Null), Some(Value::Null)),
+        (Some(json!(30000.5)), Some(json!(7))),
+        (Some(json!("30000")), Some(json!({"label": "standard"}))),
+    ] {
+        let mut body = tier_reply_20261204();
+        let top = body.as_object_mut().unwrap();
+        match threshold {
+            Some(v) => {
+                top.insert("next_tier_threshold".into(), v);
+            }
+            None => {
+                top.remove("next_tier_threshold");
+            }
+        }
+        let details = body["tier_details"].as_object_mut().unwrap();
+        match name {
+            Some(v) => {
+                details.insert("name".into(), v);
+            }
+            None => {
+                details.remove("name");
+            }
+        }
+        let (limits, out) = read_tier(body.clone(), &logs).await;
+        assert_eq!(limits, [40, 60, 80, 120], "{body}");
+        assert!(!out.contains("unknown field"), "{body}: {out}");
+    }
+}
