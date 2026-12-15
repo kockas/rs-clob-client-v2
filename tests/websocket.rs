@@ -1468,6 +1468,60 @@ mod custom_features {
     }
 
     #[tokio::test]
+    async fn market_events_with_custom_features_sends_flag_and_keeps_wire_order() {
+        let mut server = MockWsServer::start().await;
+        let endpoint = server.ws_url("/ws/market");
+
+        let client = Client::new(&endpoint, Config::default()).unwrap();
+
+        let stream = client
+            .subscribe_market_events_with_options(vec![payloads::asset_id()], true)
+            .unwrap();
+        let mut stream = Box::pin(stream);
+
+        let sub_request = server.recv_subscription().await.unwrap();
+        assert!(sub_request.contains("\"type\":\"market\""));
+        assert!(
+            sub_request.contains("\"custom_feature_enabled\":true"),
+            "the flag must be on the first subscription, got: {sub_request}"
+        );
+
+        // One receiver for all evidence: a book, then a best_bid_ask, in wire order.
+        server.send(&payloads::book().to_string());
+        server.send(&best_bid_ask().to_string());
+
+        let first = timeout(Duration::from_secs(2), stream.next()).await.unwrap().unwrap().unwrap();
+        assert!(matches!(first, WsMessage::Book(_)), "first: {first:?}");
+        let second = timeout(Duration::from_secs(2), stream.next()).await.unwrap().unwrap().unwrap();
+        match second {
+            WsMessage::BestBidAsk(bba) => {
+                assert_eq!(bba.asset_id, payloads::asset_id());
+                assert_eq!(bba.best_ask, dec!(0.52));
+            }
+            other => panic!("second must be best_bid_ask, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn market_events_without_custom_features_matches_subscribe_market_events() {
+        let mut server = MockWsServer::start().await;
+        let endpoint = server.ws_url("/ws/market");
+
+        let client = Client::new(&endpoint, Config::default()).unwrap();
+
+        let _stream = client
+            .subscribe_market_events_with_options(vec![payloads::asset_id()], false)
+            .unwrap();
+
+        let sub_request = server.recv_subscription().await.unwrap();
+        assert!(sub_request.contains("\"type\":\"market\""));
+        assert!(
+            !sub_request.contains("custom_feature_enabled"),
+            "without the option the request must be today's, got: {sub_request}"
+        );
+    }
+
+    #[tokio::test]
     async fn subscribe_best_bid_ask_receives_updates() {
         let mut server = MockWsServer::start().await;
         let endpoint = server.ws_url("/ws/market");

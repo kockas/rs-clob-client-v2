@@ -403,6 +403,19 @@ impl<S: State> Client<S> {
         resources.subscriptions.subscribe_market(asset_ids)
     }
 
+    /// Like [`Self::subscribe_market_events`], with the market channel's custom features
+    /// (`best_bid_ask`, `new_market`, `market_resolved`) requested when `custom_features` is true.
+    pub fn subscribe_market_events_with_options(
+        &self,
+        asset_ids: Vec<U256>,
+        custom_features: bool,
+    ) -> Result<impl Stream<Item = Result<WsMessage>> + use<S>> {
+        let resources = self.inner.get_or_create_channel(ChannelType::Market)?;
+        resources
+            .subscriptions
+            .subscribe_market_with_options(asset_ids, custom_features)
+    }
+
     /// Check if the WebSocket connection is established for a specific channel.
     ///
     /// Returns `false` if no subscriptions have been made yet for this channel.
