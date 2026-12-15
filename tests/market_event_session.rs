@@ -54,6 +54,12 @@ struct Harness {
 }
 impl Harness {
     async fn new(initial: &[u64], immediate_snapshot: bool) -> Self {
+        Self::build(initial, immediate_snapshot, None).await
+    }
+    async fn with_options(initial: &[u64], immediate_snapshot: bool, custom_features: bool) -> Self {
+        Self::build(initial, immediate_snapshot, Some(custom_features)).await
+    }
+    async fn build(initial: &[u64], immediate_snapshot: bool, custom_features: Option<bool>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
         let (commands, mut command_rx) = mpsc::unbounded_channel();
@@ -107,7 +113,12 @@ impl Harness {
         config.reconnect.initial_backoff = Duration::from_millis(1);
         config.reconnect.max_backoff = Duration::from_millis(5);
         let client = Client::new(&endpoint, config).unwrap();
-        let session = client.market_event_session(ids(initial)).unwrap();
+        let session = match custom_features {
+            None => client.market_event_session(ids(initial)).unwrap(),
+            Some(flag) => client
+                .market_event_session_with_options(ids(initial), flag)
+                .unwrap(),
+        };
         let harness = Self {
             client,
             session,
@@ -598,4 +609,50 @@ async fn undrained_scope_history_has_a_fail_closed_bound() {
     assert!(error.to_string().contains("history bound"));
     assert!(h.session.membership().snapshot().is_err());
     assert!(h.session.next().await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn custom_features_flag_first_subscribe_scope_change_and_resubscribe() {
+    let mut h = Harness::with_options(&[1], false, true).await;
+    let first = h.request().await;
+    assert_eq!(first["assets_ids"], json!(["1"]));
+    assert_eq!(first["custom_feature_enabled"], json!(true), "first subscribe: {first}");
+    let _ = h.scope().await;
+
+    h.session.replace_assets(ids(&[1, 2])).unwrap();
+    let added = h.request().await;
+    assert_eq!(added["assets_ids"], json!(["2"]));
+    assert_eq!(added["custom_feature_enabled"], json!(true), "scope change subscribe: {added}");
+
+    h.close_and_reconnect().await;
+    let resub = h.request().await;
+    assert_eq!(resub["custom_feature_enabled"], json!(true), "resubscribe after reconnect: {resub}");
+    let mut tokens = resub["assets_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|token| token.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    tokens.sort();
+    assert_eq!(tokens, vec!["1".to_owned(), "2".to_owned()]);
+}
+
+#[tokio::test]
+async fn without_custom_features_the_session_frames_are_todays() {
+    let mut old = Harness::new(&[1], false).await;
+    let mut new = Harness::with_options(&[1], false, false).await;
+    let (a, b) = (old.request().await, new.request().await);
+    assert_eq!(a, b);
+    assert!(b.get("custom_feature_enabled").is_none(), "first subscribe: {b}");
+    let _ = (old.scope().await, new.scope().await);
+
+    old.session.replace_assets(ids(&[1, 2])).unwrap();
+    new.session.replace_assets(ids(&[1, 2])).unwrap();
+    let (a, b) = (old.request().await, new.request().await);
+    assert_eq!(a, b);
+    assert!(b.get("custom_feature_enabled").is_none(), "scope change subscribe: {b}");
+
+    new.close_and_reconnect().await;
+    let resub = new.request().await;
+    assert!(resub.get("custom_feature_enabled").is_none(), "resubscribe: {resub}");
 }

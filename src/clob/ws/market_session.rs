@@ -164,6 +164,7 @@ pub struct MarketEventSession {
     pending: VecDeque<ScopeChange>,
     last_cut: u64,
     ended: bool,
+    custom_features: bool,
 }
 
 fn desired_assets(assets: Vec<U256>) -> Result<BTreeSet<U256>> {
@@ -177,6 +178,7 @@ fn commands(
     manager: &SubscriptionManager,
     added: &[U256],
     removed: &[U256],
+    custom_features: bool,
 ) -> Result<Vec<String>> {
     let subscribe = added
         .iter()
@@ -195,9 +197,11 @@ fn commands(
         .collect::<Vec<_>>();
     let mut batch = Vec::with_capacity(2);
     if !subscribe.is_empty() {
-        batch.push(serde_json::to_string(&SubscriptionRequest::market(
-            subscribe,
-        ))?);
+        let mut request = SubscriptionRequest::market(subscribe);
+        if custom_features {
+            request = request.with_custom_features(true);
+        }
+        batch.push(serde_json::to_string(&request)?);
     }
     if !unsubscribe.is_empty() {
         batch.push(serde_json::to_string(
@@ -223,6 +227,14 @@ fn commit_refs(manager: &SubscriptionManager, added: &[U256], removed: &[U256]) 
 
 impl MarketEventSession {
     pub(super) fn new(manager: Arc<SubscriptionManager>, assets: Vec<U256>) -> Result<Self> {
+        Self::new_with_options(manager, assets, false)
+    }
+
+    pub(super) fn new_with_options(
+        manager: Arc<SubscriptionManager>,
+        assets: Vec<U256>,
+        custom_features: bool,
+    ) -> Result<Self> {
         let desired = desired_assets(assets)?;
         let mut registry = manager
             .market_registry
@@ -237,7 +249,10 @@ impl MarketEventSession {
             .checked_add(desired.len() as u64)
             .ok_or_else(|| error("token incarnation exhausted"))?;
         let added = desired.iter().copied().collect::<Vec<_>>();
-        let batch = commands(&manager, &added, &[])?;
+        if custom_features {
+            manager.enable_custom_features();
+        }
+        let batch = commands(&manager, &added, &[], custom_features)?;
         manager.interest.add(MessageInterest::MARKET);
         // Install the wake observer BEFORE checking evidence to avoid lost wakes.
         let changes = manager.connection.evidence_changes();
@@ -308,6 +323,7 @@ impl MarketEventSession {
             pending: VecDeque::from([change]),
             last_cut: stamp.messages,
             ended: false,
+            custom_features,
         })
     }
 
@@ -377,7 +393,7 @@ impl MarketEventSession {
             .next_incarnation
             .checked_add(added.len() as u64)
             .ok_or_else(|| error("token incarnation exhausted"))?;
-        let batch = commands(manager, &added, &removed)?;
+        let batch = commands(manager, &added, &removed, self.custom_features)?;
         let mut publication = manager.connection.publication();
         let stamp = publication.stamp();
         transport(stamp, self.view.epoch)?;
@@ -588,7 +604,7 @@ impl Drop for MarketEventSession {
             .keys()
             .copied()
             .collect::<Vec<_>>();
-        let batch = commands(manager, &[], &removed);
+        let batch = commands(manager, &[], &removed, false);
         let mut publication = manager.connection.publication();
         // Close the read view even if transport failure prevents cleanup writes.
         self.view

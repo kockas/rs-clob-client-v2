@@ -187,6 +187,11 @@ impl SubscriptionManager {
         }
     }
 
+    /// Request the market channel's custom features on every later resubscription.
+    pub(super) fn enable_custom_features(&self) {
+        self.custom_features_enabled.store(true, Ordering::Relaxed);
+    }
+
     /// Re-send subscription requests for all tracked assets and markets.
     fn resubscribe_all(&self) {
         let _registry = self

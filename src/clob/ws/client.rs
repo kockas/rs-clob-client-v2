@@ -150,6 +150,24 @@ impl<S: State> Client<S> {
         )
     }
 
+    /// Like [`Self::market_event_session`], with the market channel's custom features
+    /// (`best_bid_ask`, `new_market`, `market_resolved`) requested on every subscribe the
+    /// session sends (start, scope changes) and on resubscription after a reconnect when
+    /// `custom_features` is true. With false the session's frames are those of
+    /// [`Self::market_event_session`].
+    pub fn market_event_session_with_options(
+        &self,
+        initial_assets: Vec<U256>,
+        custom_features: bool,
+    ) -> Result<super::market_session::MarketEventSession> {
+        let resources = self.inner.get_or_create_channel(ChannelType::Market)?;
+        super::market_session::MarketEventSession::new_with_options(
+            Arc::clone(&resources.subscriptions),
+            initial_assets,
+            custom_features,
+        )
+    }
+
     /// Subscribes to real-time orderbook updates for specified market assets.
     ///
     /// Returns a stream of orderbook snapshots showing all bid and ask levels.
