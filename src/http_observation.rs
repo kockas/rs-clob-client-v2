@@ -79,6 +79,101 @@ pub struct RateLimitTier {
     /// unknown field. Any JSON value or its absence is accepted, so a change of its type cannot fail the tier read.
     #[serde(default)]
     pub next_tier_threshold: Option<serde_json::Value>,
+    /// Sent by the venue next to the tier's own limits (seen first on 17 Dec 2026, equal to `tier_details`'s four
+    /// limits). Its meaning is not verified. Read when it has that shape; absent, null or another shape is `None`
+    /// and never fails the tier read.
+    #[serde(default, deserialize_with = "effective_limits")]
+    pub effective_limits: Option<EffectiveLimits>,
+    /// Sent by the venue (seen first on 17 Dec 2026, value 1). Its meaning is not verified. Any JSON number reads;
+    /// absent, null or another type is `None` and never fails the tier read.
+    #[serde(default, deserialize_with = "rate_limit_multiplier")]
+    pub rate_limit_multiplier: Option<f64>,
+}
+/// The four limits of the tier reply's `effective_limits` object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct EffectiveLimits {
+    pub order_rate_per_sec: u64,
+    pub order_burst: u64,
+    pub cancel_rate_per_sec: u64,
+    pub cancel_burst: u64,
+}
+fn effective_limits<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<EffectiveLimits>, D::Error> {
+    lenient(
+        deserializer,
+        "effective_limits",
+        serde_json::Value::is_object,
+    )
+}
+fn rate_limit_multiplier<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    lenient(
+        deserializer,
+        "rate_limit_multiplier",
+        serde_json::Value::is_number,
+    )
+}
+/// Reads a declared part of the tier reply that nothing depends on: `Some` when the value is of the JSON type
+/// `declared_type` accepts and has the declared shape, `None` when it is null or anything else (an array is not read
+/// as an object's fields by position). Never an error of its own, so a change of this part cannot fail the tier
+/// read. With `tracing`, a value that is not read is logged as a warning with the value, and unknown fields inside
+/// a value that is read are logged as the reply's own unknown fields are.
+fn lenient<'de, D, T>(
+    deserializer: D,
+    field: &'static str,
+    declared_type: fn(&serde_json::Value) -> bool,
+) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    #[cfg(feature = "tracing")]
+    {
+        let mut unknown = Vec::new();
+        let read = if declared_type(&value) {
+            serde_ignored::deserialize::<_, _, T>(value.clone(), |path| {
+                unknown.push(path.to_string());
+            })
+            .map_err(|error| error.to_string())
+        } else {
+            Err("not the declared JSON type".to_owned())
+        };
+        match read {
+            Ok(read) => {
+                for path in unknown {
+                    tracing::warn!(
+                        type_name = %std::any::type_name::<T>(),
+                        field = %format_args!("{field}.{path}"),
+                        value = %value.get(&path).unwrap_or(&serde_json::Value::Null),
+                        "unknown field in API response"
+                    );
+                }
+                Ok(Some(read))
+            }
+            Err(error) => {
+                tracing::warn!(
+                    field = %field,
+                    value = %value,
+                    error = %error,
+                    "rate-limit tier field has another shape than declared; not read"
+                );
+                Ok(None)
+            }
+        }
+    }
+    #[cfg(not(feature = "tracing"))]
+    {
+        let _: &str = field;
+        Ok(declared_type(&value)
+            .then(|| serde_json::from_value(value).ok())
+            .flatten())
+    }
 }
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct RateLimitTierDetails {

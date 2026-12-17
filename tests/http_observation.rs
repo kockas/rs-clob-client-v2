@@ -4,6 +4,7 @@ use polymarket_client_sdk_v2::{
     auth::{Credentials, Normal, state::Authenticated},
     clob::{Client, Config},
     error::{Error, Method, Status, StatusCode},
+    http_observation::{EffectiveLimits, RateLimitTier},
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -464,17 +465,19 @@ async fn ordinary_reads_also_surface_redirect_without_following() {
 
 /// The signer-tier reply, RECONSTRUCTED (key order not verified). The live console of the London box logged at
 /// 2026-12-04T13:28:25Z the two fields this struct did not declare: `next_tier_threshold` = 30000 and
-/// `tier_details.name` = "standard". The declared values are the operator's capture of 9 Nov 2026
-/// (worker `docs/architecture/astra_recurring_pm_api_source_20261109.json`, `response_bytes` 222): compact JSON
-/// of the declared fields is 176 bytes, with the two new fields exactly 222, so the reply then held both and no other.
+/// `tier_details.name` = "standard". The declared values are those of the authenticated tier observation of
+/// 9 Nov 2026, saved as evidence by a reviewer and cited in worker
+/// `docs/architecture/astra_recurring_pm_api_source_20261109.json` (`response_bytes` 222): compact JSON of the
+/// declared fields is 176 bytes, with the two new fields exactly 222. That is consistent with the reply then
+/// holding both and no other, but a byte count does not prove it.
 fn tier_reply_20261204() -> Value {
     json!({"tier":"standard","tier_details":{"name":"standard","order_rate_per_sec":40,"order_burst":60,
         "cancel_rate_per_sec":80,"cancel_burst":120,"allow_negative":true,"volume_threshold":0},
         "period":30,"next_tier_threshold":30000})
 }
 
-/// Reads `body` through the authenticated tier endpoint; returns the limits and everything logged meanwhile.
-async fn read_tier(body: Value, logs: &Logs) -> ([u64; 4], String) {
+/// Reads `body` through the authenticated tier endpoint; returns the tier and everything logged meanwhile.
+async fn read_tier_data(body: Value, logs: &Logs) -> (RateLimitTier, String) {
     logs.0.lock().unwrap().clear();
     let server = Server::new(200, body, "").await;
     let client = server.client().await;
@@ -483,17 +486,23 @@ async fn read_tier(body: Value, logs: &Logs) -> ([u64; 4], String) {
         .await
         .expect("the tier reply must read");
     assert_eq!(reply.data.tier, "standard");
-    let d = &reply.data.tier_details;
+    (
+        reply.data,
+        String::from_utf8(logs.0.lock().unwrap().clone()).unwrap(),
+    )
+}
+
+/// As `read_tier_data`, with the four limits of `tier_details` only.
+async fn read_tier(body: Value, logs: &Logs) -> ([u64; 4], String) {
+    let (tier, out) = read_tier_data(body, logs).await;
+    let d = &tier.tier_details;
     let limits = [
         d.order_rate_per_sec,
         d.order_burst,
         d.cancel_rate_per_sec,
         d.cancel_burst,
     ];
-    (
-        limits,
-        String::from_utf8(logs.0.lock().unwrap().clone()).unwrap(),
-    )
+    (limits, out)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -555,5 +564,150 @@ async fn tier_reply_of_4_dec_reads_without_unknown_fields_and_any_value_of_the_t
         let (limits, out) = read_tier(body.clone(), &logs).await;
         assert_eq!(limits, [40, 60, 80, 120], "{body}");
         assert!(!out.contains("unknown field"), "{body}: {out}");
+    }
+}
+
+/// The signer-tier reply of 17 Dec 2026, RECONSTRUCTED: the 4 Dec reply above plus the two fields the live console of
+/// the London box logged as unknown at 2026-12-17T21:33:03Z, with the logged values. Both are top-level by the logged
+/// paths (`?.effective_limits`, `?.rate_limit_multiplier`). Key order, and whether the reply holds further new
+/// fields that the log would not show, are not verified.
+fn tier_reply_20261217() -> Value {
+    let mut body = tier_reply_20261204();
+    body["effective_limits"] = json!({"cancel_burst":120,"cancel_rate_per_sec":80,"order_burst":60,"order_rate_per_sec":40});
+    body["rate_limit_multiplier"] = json!(1);
+    body
+}
+
+const LIMITS_20261217: EffectiveLimits = EffectiveLimits {
+    order_rate_per_sec: 40,
+    order_burst: 60,
+    cancel_rate_per_sec: 80,
+    cancel_burst: 120,
+};
+
+#[tokio::test(flavor = "current_thread")]
+async fn tier_reply_of_17_dec_reads_effective_limits_and_multiplier_and_no_shape_of_them_fails_the_read()
+ {
+    let logs = Logs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(logs.clone())
+        .finish();
+    // Thread-local for the whole test: another test of this file installs the global default.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // The reply as logged: no unknown field, both values read.
+    let (tier, out) = read_tier_data(tier_reply_20261217(), &logs).await;
+    assert!(
+        out.contains("deserializing JSON"),
+        "the capture saw no deserialization: {out}"
+    );
+    assert!(!out.contains("unknown field"), "{out}");
+    assert!(!out.contains("WARN"), "{out}");
+    assert_eq!(tier.effective_limits, Some(LIMITS_20261217));
+    assert_eq!(tier.rate_limit_multiplier, Some(1.0));
+
+    // Positive control: a field nobody declared is still reported inside `effective_limits`, and the limits read.
+    let mut invented = tier_reply_20261217();
+    invented["effective_limits"]["probe_unknown"] = json!(7);
+    let (tier, out) = read_tier_data(invented, &logs).await;
+    assert_eq!(tier.effective_limits, Some(LIMITS_20261217));
+    assert!(
+        out.contains("unknown field in API response")
+            && out.contains("effective_limits.probe_unknown"),
+        "{out}"
+    );
+
+    // A fractional multiplier reads.
+    let mut half = tier_reply_20261217();
+    half["rate_limit_multiplier"] = json!(0.5);
+    let (tier, out) = read_tier_data(half, &logs).await;
+    assert_eq!(tier.rate_limit_multiplier, Some(0.5));
+    assert!(!out.contains("WARN"), "{out}");
+
+    // Absent or null: read as none, nothing to report.
+    for value in [None, Some(Value::Null)] {
+        let mut body = tier_reply_20261217();
+        let top = body.as_object_mut().unwrap();
+        for key in ["effective_limits", "rate_limit_multiplier"] {
+            match &value {
+                Some(v) => top.insert(key.into(), v.clone()),
+                None => top.remove(key),
+            };
+        }
+        let (tier, out) = read_tier_data(body.clone(), &logs).await;
+        let d = &tier.tier_details;
+        assert_eq!(
+            [
+                d.order_rate_per_sec,
+                d.order_burst,
+                d.cancel_rate_per_sec,
+                d.cancel_burst
+            ],
+            [40, 60, 80, 120],
+            "{body}"
+        );
+        assert_eq!(
+            (tier.effective_limits, tier.rate_limit_multiplier),
+            (None, None),
+            "{body}"
+        );
+        assert!(!out.contains("WARN"), "{body}: {out}");
+    }
+
+    // Another shape must never fail the tier read: the value reads as none and is reported once with its field.
+    for (limits, multiplier) in [
+        (json!("40/60/80/120"), json!("1")),
+        (json!(7), json!(true)),
+        (json!([40, 60, 80, 120]), json!({"value": 1})),
+        // One limit missing.
+        (
+            json!({"cancel_burst":120,"cancel_rate_per_sec":80,"order_burst":60}),
+            json!([1]),
+        ),
+        // A fractional and a negative limit.
+        (
+            json!({"cancel_burst":120,"cancel_rate_per_sec":80,"order_burst":60,"order_rate_per_sec":40.5}),
+            json!("x"),
+        ),
+        (
+            json!({"cancel_burst":120,"cancel_rate_per_sec":80,"order_burst":60,"order_rate_per_sec":-40}),
+            json!({}),
+        ),
+    ] {
+        let mut body = tier_reply_20261217();
+        body["effective_limits"] = limits;
+        body["rate_limit_multiplier"] = multiplier;
+        let (tier, out) = read_tier_data(body.clone(), &logs).await;
+        let d = &tier.tier_details;
+        assert_eq!(
+            [
+                d.order_rate_per_sec,
+                d.order_burst,
+                d.cancel_rate_per_sec,
+                d.cancel_burst
+            ],
+            [40, 60, 80, 120],
+            "{body}"
+        );
+        assert_eq!(
+            (tier.effective_limits, tier.rate_limit_multiplier),
+            (None, None),
+            "{body}"
+        );
+        assert!(!out.contains("unknown field"), "{body}: {out}");
+        for field in ["effective_limits", "rate_limit_multiplier"] {
+            assert_eq!(
+                out.lines()
+                    .filter(|line| line.contains("WARN")
+                        && line.contains("not read")
+                        && line.contains(&format!("field={field} ")))
+                    .count(),
+                1,
+                "{field} of {body}: {out}"
+            );
+        }
     }
 }
